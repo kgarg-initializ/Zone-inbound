@@ -1,0 +1,228 @@
+# Storage Bin Allocation Logic
+
+**Service:** `StorageBinAllocationService.java`  
+**Triggered by:** `addScannedCase` API (`POST /scanned_cases/{receivingId}`)  
+**Execution mode:** Asynchronous, non-blocking — fires after the main transaction commits
+
+---
+
+## Overview
+
+When a case is scanned, the system determines the most appropriate storage bin for the received item and saves it back to `scanned_cases`. This entire process runs in a background thread and never affects the API response.
+
+Soft failures (loose bin, no eligible bin) are **not exceptions** — they are saved as `allocation_message` on the `scanned_cases` row and surfaced to the Hilla/TypeScript frontend via `ScannedCaseResponse.allocationMessage`.
+
+**Inputs (passed from `addScannedCase`):**
+
+| Parameter | Maps to request field | Description |
+|---|---|---|
+| `eanUpc` | `ean_upc` | Used to look up the EAN detail |
+| `qty` | `qty_received` | Quantity received |
+| `boxSize` | `size` | Parsed as a number for capacity comparison |
+| `scannedCasePrimaryKey` | — | Internal PK of the just-created `scanned_cases` row |
+| `warehousePrimaryKey` | — | Internal PK of the warehouse, for scoping all zone queries |
+
+**Output saved to `scanned_cases`:**
+
+| Column | Source |
+|---|---|
+| `storage_bin` | The selected bin name |
+| `zone` | `sort_c` value from `lagp_bin_data` (fixbin) or `lagp_section_data` (AFS) |
+| `storage_type` | `"ST4"` or `"ST2"` (AFS path only; null for fixbin) |
+| `allocation_message` | Soft error message when no eligible bin is found |
+
+---
+
+## Concurrency & Error Handling
+
+- The allocation is submitted via `@Async("binAllocationExecutor")` — a dedicated thread pool.
+- It is registered with `TransactionSynchronization.afterCommit()` inside `addScannedCase`, so it only starts after the main `scanned_cases` row is fully committed.
+- The entire method body is wrapped in a `try/catch`. Any unexpected failure is logged and silently swallowed — it never reaches the API caller.
+
+---
+
+## SKU Definition
+
+The SKU is resolved from `item_ean_detail` using the scanned `ean_upc`:
+
+| Field | Entity field | DB column | Notes |
+|---|---|---|---|
+| `material` | `ItemEanDetail.material` | `material` | SAP material number |
+| `gridValue` | `ItemEanDetail.gdVal` | `grid_val` | Grid/size value |
+| `stockCat2` | `ItemEanDetail.categoryValue` | `category_value` | Always 2 letters |
+
+**Stock-category matching** is applied when filtering fixbin, AFS, and lqua records: the first 2 characters of the DB `stock_category` column are compared against the 2-letter `stockCat2` (case-insensitive). This is implemented in `stockCategoryMatches(dbValue, stockCat2)`.
+
+---
+
+## Priority Order
+
+```
+Fixbin (SKU match)  →  AFS fallback (ST4 → ST2)
+```
+
+---
+
+## Step 1 — Fixbin Flow
+
+Query `fixbin_zone_data` by `warehouse + material + gridValue`, then filter rows where `stockCategoryMatches(fixbin.stock_category, stockCat2)` is true.
+
+**Expect 0 or 1 record** after the full SKU match.
+
+### 0 records found
+Fall through to AFS fallback.
+
+### 1 record found — loose bin (`flagLoose = true`)
+Save message: **"Bin found is loose, keep the carton aside."**  
+**Hard stop — do not fall through to AFS.**
+
+### 1 record found — not loose
+Run LQUA check on the fixbin's `storage_bin`:
+
+1. Query `lqua_data` by `warehouse + storage_bin`.
+2. If any record has `pb` set (not null/blank) → **putaway blocked** → fall through to AFS.
+3. Sum `total_stock` across all lqua records for the bin.
+4. Check `qty_received + total_stock <= fixbin.maximum_bin_qty`.
+   - **Satisfied** → look up `lagp_bin_data` by bin to retrieve `sort_c`, assign `storage_bin + zone`. **Done.**
+   - **Not satisfied** → fall through to AFS.
+
+> `lagp_bin_data` in the fixbin path is used only to retrieve `sort_c` (zone). No capacity check is performed against `lagp_bin`.
+
+---
+
+## Step 2 — AFS Fallback
+
+Query `afs_zone_data` by `warehouse + material + gridValue`, filter by `stockCategoryMatches(afs.stock_category, stockCat2)`.
+
+If no AFS records found → save **"No bin found for this carton. Keep the carton aside."** and stop.
+
+Get:
+- Unique storage types from `afs.stock_placement` (values: `"ST4"`, `"ST2"`)
+- Sections from `afs.storage_section_id`
+
+Priority: **ST4 first, then ST2.**
+
+> **`lagp_section_data` is the only table used in the AFS path.** `lagp_bin_data` is never queried here.
+
+---
+
+### ST4 Path
+
+#### Case A — lqua has records for SKU + ST4
+
+1. Query `lqua_data` by `warehouse + material + gridValue + storage_type = "ST4"`, filter by 2-char `stock_category` prefix.
+2. Collect distinct `storage_bin` values from lqua, sort **alphanumerically**.
+3. Batch-fetch matching rows from `lagp_section_data` by those bins (`findByWarehouseAndStorageBinIn`).
+4. Iterate bins in sorted order:
+   - If bin has no `lagp_section` record → **ignore bin**.
+   - If `lagp_section.remain_capacity >= boxSize` → **assign bin + `sort_c`**. Done.
+5. If no bin satisfies → save **"No bin found for thin carton. Keep the carton aside."**  
+   **Hard stop — do not try ST2.**
+
+#### Case B — lqua has no records for SKU + ST4
+
+1. Get ST4 sections from AFS (`stock_placement = "ST4"`).
+2. Query `lagp_section_data` by `warehouse + storage_type = "ST4" + section IN (st4Sections)`.
+3. Sort bins alphanumerically; first with `remain_capacity >= boxSize` → **assign bin + `sort_c`**. Done.
+4. If nothing found → return `null` (caller tries ST2).
+
+---
+
+### ST2 Path
+
+No lqua lookup.
+
+1. Get ST2 sections from AFS (`stock_placement = "ST2"`).
+2. Query `lagp_section_data` by `warehouse + storage_type = "ST2" + section IN (st2Sections)`.
+3. Sort bins alphanumerically; first with `remain_capacity >= boxSize` → **assign bin + `sort_c`**. Done.
+4. If nothing found → save **"No bin found for this carton. Keep the carton aside."**
+
+---
+
+## Soft Message Summary
+
+| Condition | Message saved to `allocation_message` | Fallthrough? |
+|-----------|--------------------------------------|--------------|
+| Fixbin bin is loose | `"Bin found is loose, keep the carton aside."` | No — hard stop |
+| ST4 lqua bins found, none fit in `lagp_section` | `"No bin found for thin carton. Keep the carton aside."` | No — hard stop |
+| ST2 / overall exhausted | `"No bin found for this carton. Keep the carton aside."` | No — terminal |
+
+---
+
+## Priority Summary
+
+```
+Fixbin SKU match
+  ├── 0 records ──────────────────────────────────────────▶ AFS
+  ├── 1 record, loose ────────────────────────────────────▶ message (stop)
+  └── 1 record, not loose
+        ├── lqua blocked or qty exceeds max ──────────────▶ AFS
+        └── lqua OK ─────────────────────────────────────▶ lagp_bin (sort_c) → assign ✓
+
+AFS (ST4 → ST2, lagp_section only)
+  ├── No AFS records ───────────────────────────────────▶ message (stop)
+  ├── ST4 Case A (lqua has records)
+  │     ├── bin found in lagp_section ────────────────▶ assign ✓
+  │     └── none found ────────────────────────────────▶ message (stop, no ST2)
+  ├── ST4 Case B (no lqua records)
+  │     ├── bin found in lagp_section ────────────────▶ assign ✓
+  │     └── none found ────────────────────────────────▶ try ST2
+  └── ST2
+        ├── bin found in lagp_section ────────────────▶ assign ✓
+        └── none found ────────────────────────────────▶ message (stop)
+```
+
+---
+
+## Table & Field Mapping
+
+| Spec term | DB table | Entity | Java field |
+|---|---|---|---|
+| `ean_detail.ean_upc` | `item_ean_detail` | `ItemEanDetail` | `eanUpc` |
+| `ean_detail.material` | `item_ean_detail` | `ItemEanDetail` | `material` |
+| `ean_detail.grid_val` | `item_ean_detail` | `ItemEanDetail` | `gdVal` |
+| `ean_detail.category_value` (stock_cat) | `item_ean_detail` | `ItemEanDetail` | `categoryValue` |
+| `fixbin.material` | `fixbin_zone_data` | `FixbinZoneData` | `material` |
+| `fixbin.grid_value` | `fixbin_zone_data` | `FixbinZoneData` | `gridValue` |
+| `fixbin.stock_category` | `fixbin_zone_data` | `FixbinZoneData` | `stockCategory` |
+| `fixbin.flag_loose` | `fixbin_zone_data` | `FixbinZoneData` | `flagLoose` |
+| `fixbin.maximum_bin_qty` | `fixbin_zone_data` | `FixbinZoneData` | `maximumBinQty` |
+| `lqua.storage_bin` | `lqua_data` | `LquaData` | `storageBin` |
+| `lqua.material` | `lqua_data` | `LquaData` | `material` |
+| `lqua.grid_value` | `lqua_data` | `LquaData` | `gridValue` |
+| `lqua.stock_category` | `lqua_data` | `LquaData` | `stockCategory` |
+| `lqua.storage_type` | `lqua_data` | `LquaData` | `storageType` |
+| `lqua.total_stock` | `lqua_data` | `LquaData` | `totalStock` |
+| `lqua.pb` (putaway block) | `lqua_data` | `LquaData` | `pb` |
+| `lagp_bin.sort_c` (fixbin path only) | `lagp_bin_data` | `LagpBinData` | `sortC` |
+| `afs.material` | `afs_zone_data` | `AfsZoneData` | `material` |
+| `afs.grid_value` | `afs_zone_data` | `AfsZoneData` | `gridValue` |
+| `afs.stock_category` | `afs_zone_data` | `AfsZoneData` | `stockCategory` |
+| `afs.stock_placement` (storage type) | `afs_zone_data` | `AfsZoneData` | `stockPlacement` |
+| `afs.storage_section_id` | `afs_zone_data` | `AfsZoneData` | `storageSectionId` |
+| `lagp_section.section` | `lagp_section_data` | `LagpSectionData` | `section` |
+| `lagp_section.storage_type` | `lagp_section_data` | `LagpSectionData` | `storageType` |
+| `lagp_section.storage_bin` | `lagp_section_data` | `LagpSectionData` | `storageBin` |
+| `lagp_section.remain_capacity` | `lagp_section_data` | `LagpSectionData` | `remainCapacity` |
+| `lagp_section.sort_c` | `lagp_section_data` | `LagpSectionData` | `sortC` |
+
+---
+
+## Repository Methods Added
+
+| Repository | Method | Purpose |
+|---|---|---|
+| `FixbinZoneDataRepository` | `findByWarehouseAndMaterialAndGridValue` | SKU-based fixbin lookup |
+| `LquaDataRepository` | `findByWarehouseAndMaterialAndGridValueAndStorageType` | ST4 lqua check in AFS path |
+| `AfsZoneDataRepository` | `findByWarehouseAndMaterialAndGridValue` | SKU-based AFS lookup |
+| `LagpSectionDataRepository` | `findByWarehouseAndStorageTypeAndSectionIn` | Section-based bin lookup (ST4/ST2) |
+| `LagpSectionDataRepository` | `findByWarehouseAndStorageBinIn` | Bin-based lookup for lqua-derived bins (ST4 Case A) |
+
+---
+
+## Entity / DTO Changes
+
+| File | Change |
+|---|---|
+| `ScannedCase.java` | Added `allocation_message` column (varchar 500); auto-created by Hibernate `schemagen=update` |
+| `ScannedCaseResponse.java` | Added `allocationMessage` field, wired in `from()` — visible in Hilla endpoint |
